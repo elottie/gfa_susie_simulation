@@ -1,7 +1,7 @@
 library(data.table)
 library(Matrix)
 
-## ---------- 1. Load per-chromosome objects into one pool ----------
+## ---------- 1. Load per-chromosome objects into one cs_pool ----------
 # Stores only sparse info: which CS overlap, and lead-variant r2 for non-overlapping
 # pairs above r2_min. Pass r2_close >= r2_min to make_gwasbrewer_inputs().
 load_cs_pool <- function(dir, prefix, ref_info, chrs = 1:22, r2_min = 0.05) {
@@ -122,14 +122,35 @@ finalize_inputs_polygenic <- function(sel, n_col, snp_ids = NULL,
                             polygenic_pi = 0, polygenic_proportion = 0,
                             exclude_ids = NULL) {
   sel <- copy(sel)
-  use_poly <- polygenic_pi > 0 && polygenic_proportion > 0
-  if ((polygenic_pi > 0) != (polygenic_proportion > 0))
-    warning("polygenic_pi and polygenic_proportion must both be > 0 for a background; none added")
-  if (use_poly && is.null(snp_ids))
+  
+  # Accept either one shared proportion or one proportion per column
+  if (!is.numeric(polygenic_proportion) || !(length(polygenic_proportion) %in% c(1, n_col))) {
+    stop("polygenic_proportion must be numeric, with length 1 or n_col")
+  }
+
+  # Keep polygenic_pi scalar
+  if (!is.numeric(polygenic_pi) || length(polygenic_pi) != 1) {
+    stop("polygenic_pi must be a single finite number between 0 and 1")
+  }
+
+  polygenic_proportion <- rep(polygenic_proportion, length.out = n_col)
+
+  # One background-enabled flag per column
+  use_poly <- (polygenic_pi > 0) & (polygenic_proportion > 0)
+
+  if (any((polygenic_pi > 0) != (polygenic_proportion > 0))) {
+    warning(
+      "Some columns have only one of polygenic_pi and ",
+      "polygenic_proportion > 0; no background added for those columns"
+    )
+  }
+
+  if (any(use_poly) && is.null(snp_ids)) {
     stop("snp_ids (the full reference) is required to add a polygenic background")
+  }
 
   if (is.null(snp_ids))
-    snp_ids <- unique(sel[order(suppressWarnings(as.integer(chr)), pos), id])
+   snp_ids <- unique(sel[order(suppressWarnings(as.integer(chr)), pos), id])
   sel[, row := match(id, snp_ids)]
   if (anyNA(sel$row)) stop("Some selected variants are not in snp_ids")
 
@@ -137,7 +158,11 @@ finalize_inputs_polygenic <- function(sel, n_col, snp_ids = NULL,
   pi[cbind(sel$row, sel$col)] <- 1
 
   # background candidates: not selected in any column, and not in exclude_ids (e.g. all credible set variants)
-  eligible <- if (use_poly) which(!(snp_ids %in% c(sel$id, exclude_ids))) else integer(0)
+  eligible <- if (any(use_poly)) {
+    which(!(snp_ids %in% c(sel$id, exclude_ids)))
+  } else {
+    integer(0)
+  }  
 
   fns <- vector("list", n_col)
   bg  <- vector("list", n_col)
@@ -146,27 +171,39 @@ finalize_inputs_polygenic <- function(sel, n_col, snp_ids = NULL,
     rows <- s$row
     e    <- s$effect
 
-    if (use_poly) {
+    if (use_poly[cc]) {
+      p <- polygenic_proportion[cc]
+
       m <- rbinom(1, length(eligible), polygenic_pi)  # number of bkgrnd polygenic snps
+
       if (m > 0) {
         brow <- eligible[sample.int(length(eligible), m)]
-        z    <- rnorm(m)  # raw effect of bkgrnd polygenic snp
+        z <- rnorm(m)  # raw effect of bkgrnd polygenic snp
+
+        # Allocate squared-effect shares using this column's proportion
         # sum of squared effects = 1
         # shares of total sum of squares: background = proportion, credible sets = 1 - proportion
         if (length(e) > 0) {
-          e <- e * sqrt((1 - polygenic_proportion) / sum(e^2))
-          z <- z * sqrt(polygenic_proportion / sum(z^2))
+          e <- e * sqrt((1 - p) / sum(e^2))
+          z <- z * sqrt(p / sum(z^2))
         } else {
           z <- z / sqrt(sum(z^2))
         }
+
         # mark bkgrnd snps as causal, store info about them
         pi[brow, cc] <- 1
-        bg[[cc]] <- data.table(col = cc, row = brow, id = snp_ids[brow], effect = z)
+        bg[[cc]] <- data.table(
+          col = cc,
+          row = brow,
+          id = snp_ids[brow],
+          effect = z
+        )
+
         rows <- c(rows, brow)
-        e    <- c(e, z)
+        e <- c(e, z)
       }
     }
-    # make functions fori generating causal snp effects
+    # make functions for generating causal snp effects
     # rescales sum of squared snp effects = sd^2
     fns[[cc]] <- make_fixed_effect_fn(e[order(rows)])   # effects in row order
   }
@@ -205,19 +242,19 @@ resolve_n_causal <- function(n_causal_fn, n_col) {
 #Example: three factors
 #K <- 3
 #factor_inputs <- make_gwasbrewer_inputs(
-#  pool = pool,
+#  cs_pool = cs_pool,
 #  n_col = K,
 #  n_causal_fn = list(5L, 10L, 4L)
 #)
-make_gwasbrewer_inputs <- function(pool, n_col, n_causal_fn, n_close = 0, r2_close = 0.5,
+make_gwasbrewer_inputs <- function(cs_pool, n_col, n_causal_fn, n_close = 0, r2_close = 0.5,
                                    snp_ids = NULL, exclude_cs = character(0), seed = NULL,
                                    polygenic_pi = 0, polygenic_proportion = 0) {
   if (!is.null(seed)) set.seed(seed)
-  cs  <- pool$cs
+  cs  <- cs_pool$cs
   ncs <- length(cs)
-  ed  <- pool$edges[r2 > r2_close]
+  ed  <- cs_pool$edges[r2 > r2_close]
   nbr <- split(ed$j, factor(ed$i, levels = seq_len(ncs)))                 # close neighbors
-  ovl <- split(pool$overlaps$j, factor(pool$overlaps$i, levels = seq_len(ncs)))
+  ovl <- split(cs_pool$overlaps$j, factor(cs_pool$overlaps$i, levels = seq_len(ncs)))
   has_nbr <- lengths(nbr) > 0
 
   # blocked = already selected, overlapping a selected CS, excluded, or not usable
@@ -287,7 +324,7 @@ make_gwasbrewer_inputs <- function(pool, n_col, n_causal_fn, n_close = 0, r2_clo
 
   #c(finalize_inputs(sel, n_col, snp_ids),
   #  list(N = N, pairs = rbindlist(pairs)))
-  cs_snp_ids <- unique(unlist(lapply(pool$cs, `[[`, "id"), use.names = FALSE))
+  cs_snp_ids <- unique(unlist(lapply(cs_pool$cs, `[[`, "id"), use.names = FALSE))
   c(finalize_inputs_polygenic(sel, n_col, snp_ids,
                     polygenic_pi = polygenic_pi,
                     polygenic_proportion = polygenic_proportion,

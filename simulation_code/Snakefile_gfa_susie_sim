@@ -1,0 +1,149 @@
+# make output directories.  snakemake will make them for us
+DATADIR = "sim_data"
+RESULTDIR = "sim_results"
+
+seed = 456
+#seed_values = [123, 456, 789]
+
+prop_eff_thru_fac = 0.5
+n_trait = 20
+n_fac = 5
+n_close_peaks_trait_values = [0, 4, 12]
+n_close_peaks_fac_values = [0, 4, 12]
+
+susie_pip = 0.5
+susie_cutoff = 5e-8
+
+output_prefix = (
+    f"{n_trait}Trt_{n_fac}Fac"
+    f"_PropEffFac{prop_eff_thru_fac}"
+    "_NCloseTrait{n_close_peaks_trait}"
+    "_NCloseFac{n_close_peaks_fac}"
+    f"_Seed{seed}"
+    f"_SuSiEPIP{susie_pip}_SuSiECutoff{susie_cutoff}"
+)
+
+inp = expand(
+    f"{RESULTDIR}/FactorManhatts_GFA{{fit_type}}_{output_prefix}.pdf",
+    fit_type=["Classic", "SuSiE"],
+    n_close_peaks_trait=n_close_peaks_trait_values,
+    n_close_peaks_fac=n_close_peaks_fac_values
+)
+
+rule all:
+    input:
+        #f"SimTrtManhatts_{output_prefix}.pdf"
+        #f"GFAClassicFmats_{output_prefix}.pdf",
+        #f"GFASuSiEFmats_{output_prefix}.pdf"
+        #f"FactorManhatts_GFAClassic_{output_prefix}.pdf"
+        inp
+
+rule build_gwasbrewer_inputs:
+    input:
+        cs_obj_dir = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/metab_susie/credible_set_info/cs_objects/",
+        ld_ref = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/metab_susie/ld_ref/metsim_ld_ref_1M.RDS",
+        cs_counts = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/credible_set_counts.RDS"
+    output:
+        eff_fac = f"{DATADIR}/GBInp_{output_prefix}_EffFac.RDS",
+        eff_direc = f"{DATADIR}/GBInp_{output_prefix}_EffDirec.RDS"
+    params:
+        cs_obj_prefix = "metsim_2022.susie.all_in.pval5e-8",
+        seed = seed,
+        detect_buffer = 1.5,
+        prop_eff_thru_fac = prop_eff_thru_fac,
+        n_trait = n_trait,
+        n_fac = n_fac,
+        trait_polygenicity_range = [0.3, 0.7]
+    resources:
+        mem_mb = 16000
+    script:
+        "R/build_gwasbrewer_input.R"
+
+rule generate_facs:
+    input:
+        herit_obj = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/simulation_code/metDict.RDS"  # should be cleaned up.  right now assumes df with column called GREML_PC5_Herit
+    output:
+        true_F_mat = f"{DATADIR}/TrueFMat_{output_prefix}.RData"
+    params:  # a lot more can be added
+        seed = seed,
+        n_trait = n_trait,
+        n_fac = n_fac
+    script:
+        "R/generate_factor_structure.R"
+
+# right now the sim does the 20trt, 5fac structured myF from gfa vignette, this could be made an option to allow different factor patterns
+# or another small preceding snakemake rule
+rule brew_sim_traits:
+    input:
+        eff_fac = f"{DATADIR}/GBInp_{output_prefix}_EffFac.RDS",
+        eff_direc = f"{DATADIR}/GBInp_{output_prefix}_EffDirec.RDS",
+        ld_ref = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/metab_susie/ld_ref/metsim_ld_ref_1M.RDS",
+        herit_obj = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/simulation_code/metDict.RDS",  # should be cleaned up.  right now assumes df with column called GREML_PC5_Herit
+        true_F_mat = f"{DATADIR}/TrueFMat_{output_prefix}.RData"
+    output:
+        trait_dat = f"{DATADIR}/SimTrtDat_{output_prefix}.RDS",
+        trait_manhatts = f"{DATADIR}/SimTrtManhatts_{output_prefix}.pdf"
+    params:
+        seed = seed,
+        N_ppl_gwas = 10000
+    resources:
+        mem_mb = 48000
+    script:
+        "R/brew_sim_traits.R"
+
+rule run_classic_gfa:
+    input:
+        trait_dat = f"{DATADIR}/SimTrtDat_{output_prefix}.RDS",
+        ld_ref = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/metab_susie/ld_ref/metsim_ld_ref_1M.RDS"
+    output:
+        gfa_fit = f"{RESULTDIR}/GFAClassicFit_{output_prefix}.RDS",
+        gfa_heatmaps = f"{RESULTDIR}/GFAClassicFmats_{output_prefix}.pdf"
+    params:
+        seed = seed,
+        N_ppl_gwas = 10000
+    resources:
+        mem_mb = 24000
+    script:
+        "R/run_classic_gfa.R"
+
+rule run_susie_gfa:
+    input:
+        trait_dat = f"{DATADIR}/SimTrtDat_{output_prefix}.RDS",
+        ld_ref = "/nfs/turbo/sph-jvmorr/GFA_susie/simulation/metab_susie/ld_ref/metsim_ld_ref_1M.RDS"
+    output:
+        gfa_fit = f"{RESULTDIR}/GFASuSiEFit_{output_prefix}.RDS",
+        gfa_heatmaps = f"{RESULTDIR}/GFASuSiEFmats_{output_prefix}.pdf"
+    params:
+        seed = seed,
+        N_ppl_gwas = 10000,
+        susie_pip = susie_pip,
+        susie_cutoff = susie_cutoff
+    resources:
+        mem_mb = 24000
+    script:
+        "R/run_susie_gfa.R"
+
+rule snp_loadings_on_facs:
+    input:
+        trait_dat = f"{DATADIR}/SimTrtDat_{output_prefix}.RDS",
+        gfa_fit = f"{RESULTDIR}/GFA{{fit_type}}Fit_{output_prefix}.RDS"
+    output:
+        snp_loadings = f"{RESULTDIR}/SNPLoadingsOnFacs_GFA{{fit_type}}_{output_prefix}.tsv"
+    wildcard_constraints:
+        fit_type = "Classic|SuSiE"
+    script:
+        "R/estL_gls.R"
+
+rule plot_factor_manhattans:
+    input:
+        snp_loadings = f"{RESULTDIR}/SNPLoadingsOnFacs_GFA{{fit_type}}_{output_prefix}.tsv",
+        eff_fac = f"{DATADIR}/GBInp_{output_prefix}_EffFac.RDS",
+        eff_direc = f"{DATADIR}/GBInp_{output_prefix}_EffDirec.RDS",
+        gfa_fit = f"{RESULTDIR}/GFA{{fit_type}}Fit_{output_prefix}.RDS",
+        true_F_mat = f"{DATADIR}/SimTrtDat_{output_prefix}.RDS"
+    output:
+        fac_manhatts = f"{RESULTDIR}/FactorManhatts_GFA{{fit_type}}_{output_prefix}.pdf"
+    wildcard_constraints:
+        fit_type = "Classic|SuSiE"
+    script:
+        "R/plot_factor_manhattan.R"

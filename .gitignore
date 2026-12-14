@@ -1,5 +1,11 @@
 *.out
 /metab_susie/
 *.RDS
+*.RData
 *.swp
 *.pdf
+*.tsv
+logs/
+sim_data/
+sim_results/
+.snakemake/
